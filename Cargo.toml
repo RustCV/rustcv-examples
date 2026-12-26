@@ -1,0 +1,29 @@
+[package]
+name = "rustcv-examples"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+authors = ["Leon <leon@leonrust.com>"]
+license = "MIT"
+description = "Interactive cross-platform desktop showcase application demonstrating RustCV core data structures, zero-allocation imgproc operators, hardened codecs, and HighGUI."
+repository = "https://github.com/RustCV/rustcv-examples"
+homepage = "https://rustcv.org"
+keywords = ["computer-vision", "rustcv", "egui", "desktop", "examples"]
+categories = ["computer-vision", "gui", "multimedia::images"]
+publish = false
+
+[dependencies]
+rustcv = { version = "0.3.1", features = ["camera", "highgui", "imgcodecs", "ttf-font"] }
+eframe = { version = "0.31", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "x11",
+    "wayland",
+] }
+rfd = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
