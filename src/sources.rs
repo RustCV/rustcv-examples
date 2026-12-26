@@ -85,11 +85,66 @@ impl CameraResolution {
 }
 
 /// Shared state exchanged between the background camera capture thread and the UI thread.
+///
+/// Uses separate `latest` (unread frame produced by the worker) and `recycle` (previous buffer
+/// returned by the UI thread) slots so the UI never swaps stale frames back into `latest`,
+/// while preserving zero-allocation steady-state buffer reuse across both threads.
 struct CameraShared {
+    /// Most recently captured unread frame waiting to be consumed by the UI thread.
     latest: Option<Mat>,
+    /// Previously displayed buffer returned by the UI thread for zero-allocation reuse.
+    recycle: Option<Mat>,
+    /// Latest camera error message, if any.
     error: Option<String>,
+    /// Measured hardware capture rate in the background thread.
     capture_fps: f32,
+    /// Monotonically increasing sequence counter incremented on every captured frame.
     frame_seq: u64,
+}
+
+impl CameraShared {
+    /// Create an empty exchange state.
+    fn new() -> Self {
+        Self {
+            latest: None,
+            recycle: None,
+            error: None,
+            capture_fps: 0.0,
+            frame_seq: 0,
+        }
+    }
+
+    /// Publish a freshly captured `frame` as `latest` and return a reusable buffer to the worker.
+    ///
+    /// Implements an **Always-Latest** drop policy: if the UI has not yet consumed the previous
+    /// `latest` frame, that older frame is reclaimed directly into the worker so capture never
+    /// stalls and latency never accumulates.
+    fn publish(&mut self, frame: Mat, measured_fps: Option<f32>) -> Mat {
+        let superseded = self.latest.replace(frame);
+        self.frame_seq = self.frame_seq.wrapping_add(1);
+        self.error = None;
+        if let Some(fps) = measured_fps {
+            self.capture_fps = fps;
+        }
+        self.recycle
+            .take()
+            .or(superseded)
+            .unwrap_or_else(Mat::empty)
+    }
+
+    /// Consume the latest unread frame into `dst`, returning the previous non-empty `dst` buffer
+    /// into `recycle` for zero-allocation reuse. Returns `true` if a new frame was consumed.
+    fn consume_into(&mut self, dst: &mut Mat) -> bool {
+        if let Some(fresh) = self.latest.take() {
+            let old = std::mem::replace(dst, fresh);
+            if !old.is_empty() {
+                self.recycle = Some(old);
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// Active background hardware camera worker.
@@ -108,12 +163,7 @@ impl CameraWorker {
         ctx: egui::Context,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
-        let shared = Arc::new(Mutex::new(CameraShared {
-            latest: None,
-            error: None,
-            capture_fps: 0.0,
-            frame_seq: 0,
-        }));
+        let shared = Arc::new(Mutex::new(CameraShared::new()));
 
         let stop_clone = Arc::clone(&stop);
         let shared_clone = Arc::clone(&shared);
@@ -157,15 +207,7 @@ impl CameraWorker {
                             };
 
                             if let Ok(mut s) = shared_clone.lock() {
-                                // Swap pre-allocated Mat buffers to avoid steady-state copies.
-                                let mut prev = s.latest.take().unwrap_or_else(Mat::empty);
-                                std::mem::swap(&mut prev, &mut local_frame);
-                                s.latest = Some(prev);
-                                s.frame_seq = s.frame_seq.wrapping_add(1);
-                                s.error = None;
-                                if let Some(fps) = measured_fps {
-                                    s.capture_fps = fps;
-                                }
+                                local_frame = s.publish(local_frame, measured_fps);
                             }
                             ctx.request_repaint();
                         }
@@ -233,6 +275,8 @@ pub struct SourceManager {
     pub camera_fps: f32,
     /// Active background camera worker (when running).
     camera_worker: Option<CameraWorker>,
+    /// Monotonic frame revision incremented whenever the active source frame changes.
+    frame_revision: u64,
     /// Monotonic animation phase in seconds.
     anim_time: f32,
     /// Last tick timestamp for synthetic animation.
@@ -255,6 +299,7 @@ impl Default for SourceManager {
             camera_frame: Mat::empty(),
             camera_fps: 0.0,
             camera_worker: None,
+            frame_revision: 1,
             anim_time: 0.0,
             last_tick: Instant::now(),
         };
@@ -304,6 +349,7 @@ impl SourceManager {
                 self.loaded_image_name = Some(name);
                 self.status_message = None;
                 self.kind = SourceKind::Image;
+                self.frame_revision = self.frame_revision.wrapping_add(1);
             }
             Err(e) => {
                 self.status_message = Some(format!("Failed to load image: {e}"));
@@ -311,9 +357,17 @@ impl SourceManager {
         }
     }
 
-    /// Advance animations / poll the camera worker and return a reference to the current
-    /// `BGR24` `U8` source [`Mat`].
-    pub fn current_frame(&mut self) -> &Mat {
+    /// Monotonically increasing revision counter that increments whenever the active source
+    /// produces a new frame (used to skip redundant re-encoding/uploads on unchanged frames).
+    #[must_use]
+    pub const fn frame_revision(&self) -> u64 {
+        self.frame_revision
+    }
+
+    /// Advance synthetic animation or poll the background camera worker without copying the frame.
+    ///
+    /// Call [`Self::active_mat`] afterwards to borrow the current `BGR24` `U8` [`Mat`] zero-copy.
+    pub fn advance(&mut self) {
         let dt = self.last_tick.elapsed().as_secs_f32().min(0.1);
         self.last_tick = Instant::now();
 
@@ -321,27 +375,26 @@ impl SourceManager {
             SourceKind::Synthetic => {
                 if !self.paused {
                     self.anim_time += dt;
-                }
-                render_synthetic_frame(
-                    &mut self.synthetic_frame,
-                    self.synthetic_scene,
-                    self.anim_time,
-                );
-                &self.synthetic_frame
-            }
-            SourceKind::Image => {
-                if let Some(ref img) = self.loaded_image {
-                    img
+                    render_synthetic_frame(
+                        &mut self.synthetic_frame,
+                        self.synthetic_scene,
+                        self.anim_time,
+                    );
+                    self.frame_revision = self.frame_revision.wrapping_add(1);
                 } else {
-                    &self.synthetic_frame
+                    render_synthetic_frame(
+                        &mut self.synthetic_frame,
+                        self.synthetic_scene,
+                        self.anim_time,
+                    );
                 }
             }
+            SourceKind::Image => {}
             SourceKind::Camera => {
                 if let Some(ref worker) = self.camera_worker {
                     if let Ok(mut shared) = worker.shared.lock() {
-                        if let Some(mut fresh) = shared.latest.take() {
-                            std::mem::swap(&mut self.camera_frame, &mut fresh);
-                            shared.latest = Some(fresh);
+                        if shared.consume_into(&mut self.camera_frame) {
+                            self.frame_revision = self.frame_revision.wrapping_add(1);
                         }
                         self.camera_fps = shared.capture_fps;
                         if let Some(ref err) = shared.error {
@@ -349,6 +402,17 @@ impl SourceManager {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Borrow the active `BGR24` `U8` source [`Mat`] with zero copying.
+    #[must_use]
+    pub fn active_mat(&self) -> &Mat {
+        match self.kind {
+            SourceKind::Synthetic => &self.synthetic_frame,
+            SourceKind::Image => self.loaded_image.as_ref().unwrap_or(&self.synthetic_frame),
+            SourceKind::Camera => {
                 if !self.camera_frame.is_empty() {
                     &self.camera_frame
                 } else {
@@ -506,5 +570,39 @@ mod tests {
             assert_eq!(mat.channels, 3);
             assert_eq!(mat.elem_type, ElementType::U8);
         }
+    }
+
+    #[test]
+    fn camera_shared_does_not_ping_pong_stale_frames() {
+        let mut shared = CameraShared::new();
+        let mut ui_frame = Mat::empty();
+
+        let mut f1 = Mat::new_with_type(2, 2, 3, ElementType::U8);
+        f1.data.fill(11);
+        let _ = shared.publish(f1, Some(30.0));
+
+        // First UI consume retrieves Frame 1.
+        assert!(shared.consume_into(&mut ui_frame));
+        assert_eq!(ui_frame.data[0], 11);
+
+        // Second UI poll before Frame 2 arrives must NOT revert `ui_frame` to empty or stale data.
+        assert!(!shared.consume_into(&mut ui_frame));
+        assert_eq!(ui_frame.data[0], 11);
+
+        // Two rapid publishes without a UI consume implement Always-Latest (Frame 3 wins).
+        let mut f2 = Mat::new_with_type(2, 2, 3, ElementType::U8);
+        f2.data.fill(22);
+        let reused_from_f2 = shared.publish(f2, None);
+        assert!(reused_from_f2.is_empty());
+
+        let mut f3 = Mat::new_with_type(2, 2, 3, ElementType::U8);
+        f3.data.fill(33);
+        let superseded = shared.publish(f3, Some(30.0));
+        assert_eq!(superseded.data[0], 22);
+
+        assert!(shared.consume_into(&mut ui_frame));
+        assert_eq!(ui_frame.data[0], 33);
+        // Previous Frame 1 buffer was recycled for the worker to reuse on next publish.
+        assert!(shared.recycle.is_some());
     }
 }

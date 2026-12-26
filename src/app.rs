@@ -4,7 +4,7 @@
 //! inspector, and center interactive canvas (Result / Split Slider / Side-by-Side, drag ROI,
 //! draggable 4-corner perspective handles, letterbox hover mapping, and file drag-and-drop).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 use rustcv::imgcodecs::imwrite;
@@ -60,7 +60,8 @@ pub struct RustCvExamplesApp {
     // --- GPU Texture & Canvas State ---
     tex_src: Option<egui::TextureHandle>,
     tex_dst: Option<egui::TextureHandle>,
-    rgba_scratch: Vec<egui::Color32>,
+    /// Revision of the source frame last uploaded to `tex_src` (avoids redundant uploads).
+    last_src_tex_rev: u64,
     /// Active perspective corner index being dragged (`0..=3`), if any.
     dragging_corner: Option<usize>,
     /// Drag start position in normalized canvas coordinates for ROI selection.
@@ -95,7 +96,7 @@ impl RustCvExamplesApp {
             highgui_gates: HighGuiGatesState::default(),
             tex_src: None,
             tex_dst: None,
-            rgba_scratch: Vec::new(),
+            last_src_tex_rev: 0,
             dragging_corner: None,
             roi_drag_origin: None,
             last_frame_instant: Instant::now(),
@@ -104,34 +105,35 @@ impl RustCvExamplesApp {
         }
     }
 
-    /// Upload a `BGR24` `U8` [`Mat`] into an `egui::TextureHandle`, reusing `self.rgba_scratch`.
+    /// Upload a `BGR24` `U8` [`Mat`] into an `egui::TextureHandle` with a single pass and
+    /// zero extra `Vec::clone()`.
     fn upload_bgr_texture(
         ctx: &egui::Context,
         name: &str,
         mat: &Mat,
         slot: &mut Option<egui::TextureHandle>,
-        rgba_buf: &mut Vec<egui::Color32>,
     ) {
         if mat.is_empty() || mat.channels != 3 {
             return;
         }
         let w = mat.cols as usize;
         let h = mat.rows as usize;
-        rgba_buf.clear();
-        rgba_buf.reserve(w * h);
+        let mut pixels = Vec::with_capacity(w * h);
 
         for r in 0..mat.rows {
             if let Ok(row) = mat.try_row_bytes(r) {
-                let (pixels, _) = row.as_chunks::<3>();
-                for px in pixels {
-                    rgba_buf.push(egui::Color32::from_rgb(px[2], px[1], px[0]));
-                }
+                let (bgr_row, _) = row.as_chunks::<3>();
+                pixels.extend(
+                    bgr_row
+                        .iter()
+                        .map(|px| egui::Color32::from_rgb(px[2], px[1], px[0])),
+                );
             }
         }
 
         let image = egui::ColorImage {
             size: [w, h],
-            pixels: rgba_buf.clone(),
+            pixels,
         };
 
         match slot {
@@ -169,6 +171,7 @@ impl RustCvExamplesApp {
                 {
                     self.sources.stop_camera();
                     self.sources.kind = SourceKind::Synthetic;
+                    self.last_src_tex_rev = 0;
                 }
                 if ui
                     .selectable_label(self.sources.kind == SourceKind::Image, s.source_image)
@@ -176,18 +179,21 @@ impl RustCvExamplesApp {
                 {
                     self.sources.stop_camera();
                     self.sources.kind = SourceKind::Image;
+                    self.last_src_tex_rev = 0;
                 }
                 if ui
                     .selectable_label(self.sources.kind == SourceKind::Camera, s.source_camera)
                     .clicked()
                 {
                     self.sources.kind = SourceKind::Camera;
+                    self.last_src_tex_rev = 0;
                 }
 
                 ui.separator();
 
                 match self.sources.kind {
                     SourceKind::Synthetic => {
+                        let prev_scene = self.sources.synthetic_scene;
                         egui::ComboBox::from_id_salt("synth_scene")
                             .selected_text(self.sources.synthetic_scene.label())
                             .show_ui(ui, |ui| {
@@ -199,6 +205,9 @@ impl RustCvExamplesApp {
                                     );
                                 }
                             });
+                        if self.sources.synthetic_scene != prev_scene {
+                            self.last_src_tex_rev = 0;
+                        }
                         let label = if self.sources.paused {
                             s.resume_label
                         } else {
@@ -289,13 +298,14 @@ impl RustCvExamplesApp {
 
             // Telemetry bar
             ui.horizontal_wrapped(|ui| {
-                let display_fps =
-                    if self.sources.kind == SourceKind::Camera && self.sources.camera_fps > 0.1 {
-                        self.sources.camera_fps
-                    } else {
-                        self.smoothed_fps
-                    };
-                ui.monospace(format!("{}: {:5.1}", s.telem_fps, display_fps));
+                if self.sources.kind == SourceKind::Camera && self.sources.is_camera_running() {
+                    ui.monospace(format!(
+                        "{}: {:5.1} | {}: {:5.1}",
+                        s.telem_cam_fps, self.sources.camera_fps, s.telem_ui_fps, self.smoothed_fps
+                    ));
+                } else {
+                    ui.monospace(format!("{}: {:5.1}", s.telem_fps, self.smoothed_fps));
+                }
                 ui.separator();
                 ui.monospace(format!(
                     "{}: {:.2} ms",
@@ -616,58 +626,65 @@ impl eframe::App for RustCvExamplesApp {
 
         self.handle_dropped_files(ctx);
 
-        // Fetch active source frame and run the selected demo module.
-        let src = self.sources.current_frame().clone();
-        match self.active_tab {
-            DemoTab::CoreMat => {
-                self.core_mat
-                    .process(&src, &mut self.buffers, &mut self.metrics);
+        // Advance active source without copying the frame buffer.
+        self.sources.advance();
+        let frame_rev = self.sources.frame_revision();
+        {
+            let src = self.sources.active_mat();
+            match self.active_tab {
+                DemoTab::CoreMat => {
+                    self.core_mat
+                        .process(src, &mut self.buffers, &mut self.metrics);
+                }
+                DemoTab::ColorGeo => {
+                    self.color_geo
+                        .process(src, &mut self.buffers, &mut self.metrics);
+                }
+                DemoTab::FilterEdge => {
+                    self.filter_edge
+                        .process(src, &mut self.buffers, &mut self.metrics);
+                }
+                DemoTab::DrawingFont => {
+                    self.drawing_font
+                        .process(src, &mut self.buffers, &mut self.metrics);
+                }
+                DemoTab::CodecsSafety => {
+                    self.codecs_safety.process(
+                        src,
+                        frame_rev,
+                        &mut self.buffers,
+                        &mut self.metrics,
+                    );
+                }
+                DemoTab::HighGuiGates => {
+                    self.highgui_gates
+                        .process(src, &mut self.buffers, &mut self.metrics);
+                }
             }
-            DemoTab::ColorGeo => {
-                self.color_geo
-                    .process(&src, &mut self.buffers, &mut self.metrics);
-            }
-            DemoTab::FilterEdge => {
-                self.filter_edge
-                    .process(&src, &mut self.buffers, &mut self.metrics);
-            }
-            DemoTab::DrawingFont => {
-                self.drawing_font
-                    .process(&src, &mut self.buffers, &mut self.metrics);
-            }
-            DemoTab::CodecsSafety => {
-                self.codecs_safety
-                    .process(&src, &mut self.buffers, &mut self.metrics);
-            }
-            DemoTab::HighGuiGates => {
-                self.highgui_gates
-                    .process(&src, &mut self.buffers, &mut self.metrics);
+            // Estimate reused buffer footprint from destination capacity.
+            self.metrics.scratch_bytes = self.buffers.dst.data.capacity();
+
+            // Skip uploading the original texture in Result-only mode to cut GPU upload work in half.
+            if self.view_mode != ViewMode::Result
+                && (self.tex_src.is_none() || self.last_src_tex_rev != frame_rev)
+            {
+                Self::upload_bgr_texture(ctx, "rustcv_src", src, &mut self.tex_src);
+                self.last_src_tex_rev = frame_rev;
             }
         }
-        // Estimate reused ScratchBuf footprint from dst dimensions.
-        self.metrics.scratch_bytes = self.buffers.dst.data.capacity();
 
-        // Upload textures for canvas display.
-        Self::upload_bgr_texture(
-            ctx,
-            "rustcv_src",
-            &src,
-            &mut self.tex_src,
-            &mut self.rgba_scratch,
-        );
         Self::upload_bgr_texture(
             ctx,
             "rustcv_dst",
             &self.buffers.display_bgr,
             &mut self.tex_dst,
-            &mut self.rgba_scratch,
         );
 
         let s = strings(self.lang);
         self.render_top_bar(ctx, s);
         self.render_sidebar(ctx, s);
 
-        // Right inspector panel
+        // Right inspector panel (borrows `sources.active_mat()` zero-copy alongside demo state).
         egui::SidePanel::right("inspector_panel")
             .resizable(true)
             .default_width(300.0)
@@ -676,21 +693,26 @@ impl eframe::App for RustCvExamplesApp {
                 ui.add_space(6.0);
                 ui.heading(s.inspector_header);
                 ui.separator();
+                let src = self.sources.active_mat();
                 egui::ScrollArea::vertical().show(ui, |ui| match self.active_tab {
-                    DemoTab::CoreMat => self.core_mat.ui(ui, s, &src),
+                    DemoTab::CoreMat => self.core_mat.ui(ui, s, src),
                     DemoTab::ColorGeo => self.color_geo.ui(ui, s),
                     DemoTab::FilterEdge => self.filter_edge.ui(ui, s),
                     DemoTab::DrawingFont => self.drawing_font.ui(ui, s),
-                    DemoTab::CodecsSafety => self.codecs_safety.ui(ui, s, &src),
+                    DemoTab::CodecsSafety => self.codecs_safety.ui(ui, s, src),
                     DemoTab::HighGuiGates => self.highgui_gates.ui(ui, s),
                 });
             });
 
         self.render_canvas(ctx, s);
 
-        // Keep animated synthetic scenes repainting smoothly.
+        // Keep animated synthetic scenes and live hardware cameras repainting smoothly.
+        // Relying solely on background-thread `ctx.request_repaint()` can starve in eframe/winit
+        // if duplicate UserEvents are coalesced into `EventResult::Wait`.
         if self.sources.kind == SourceKind::Synthetic && !self.sources.paused {
             ctx.request_repaint();
+        } else if self.sources.kind == SourceKind::Camera && self.sources.is_camera_running() {
+            ctx.request_repaint_after(Duration::from_millis(16));
         }
     }
 }

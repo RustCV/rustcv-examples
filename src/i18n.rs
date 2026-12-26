@@ -83,6 +83,10 @@ pub struct Strings {
     pub inspector_header: &'static str,
     /// Telemetry FPS label.
     pub telem_fps: &'static str,
+    /// Telemetry camera capture FPS label.
+    pub telem_cam_fps: &'static str,
+    /// Telemetry UI presentation FPS label.
+    pub telem_ui_fps: &'static str,
     /// Telemetry operator time label.
     pub telem_op_time: &'static str,
     /// Telemetry heap allocations label.
@@ -277,6 +281,8 @@ pub const EN: Strings = Strings {
     nav_header: "Showcase Modules",
     inspector_header: "Parameters & Inspector",
     telem_fps: "FPS",
+    telem_cam_fps: "Cam FPS",
+    telem_ui_fps: "UI FPS",
     telem_op_time: "Op Time",
     telem_allocs: "Op Allocs",
     telem_scratch: "ScratchBuf",
@@ -386,6 +392,8 @@ pub const ZH: Strings = Strings {
     nav_header: "功能演示模块",
     inspector_header: "参数与检查器",
     telem_fps: "帧率",
+    telem_cam_fps: "采集帧率",
+    telem_ui_fps: "画面帧率",
     telem_op_time: "算子耗时",
     telem_allocs: "算子堆分配",
     telem_scratch: "复用缓冲",

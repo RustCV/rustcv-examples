@@ -58,6 +58,8 @@ pub struct CodecsSafetyState {
     // --- EXIF Orientation 1-8 lab ---
     /// Selected EXIF Orientation tag (`1`..=`8`).
     pub exif_orientation: u8,
+    /// Cached `(frame_revision, format, imread_mode)` so RoundTrip avoids re-encoding identical frames.
+    roundtrip_cache_key: (u64, ImageFormat, ImreadMode),
     /// Cached orientation value so we only rebuild the comparison card when changed.
     cached_exif_orientation: u8,
     /// Side-by-side comparison canvas (`raw un-oriented | EXIF auto-corrected`).
@@ -81,6 +83,7 @@ impl Default for CodecsSafetyState {
                 .to_owned(),
             limits_passed: None,
             exif_orientation: 6,
+            roundtrip_cache_key: (u64::MAX, ImageFormat::Jpeg, ImreadMode::Color),
             cached_exif_orientation: 0,
             exif_canvas: Mat::empty(),
         }
@@ -89,29 +92,39 @@ impl Default for CodecsSafetyState {
 
 impl CodecsSafetyState {
     /// Execute the active codec demonstration and update `bufs.display_bgr` + `metrics`.
-    pub fn process(&mut self, src: &Mat, bufs: &mut DemoBuffers, metrics: &mut FrameMetrics) {
+    pub fn process(
+        &mut self,
+        src: &Mat,
+        frame_revision: u64,
+        bufs: &mut DemoBuffers,
+        metrics: &mut FrameMetrics,
+    ) {
         if src.is_empty() {
             return;
         }
 
         match self.mode {
             CodecLabMode::RoundTrip => {
-                self.last_raw_bytes = (src.rows as usize)
-                    .saturating_mul(src.cols as usize)
-                    .saturating_mul(usize::from(src.channels));
+                let cache_key = (frame_revision, self.format, self.imread_mode);
+                if self.roundtrip_cache_key != cache_key || bufs.dst.is_empty() {
+                    self.last_raw_bytes = (src.rows as usize)
+                        .saturating_mul(src.cols as usize)
+                        .saturating_mul(usize::from(src.channels));
 
-                let t_enc = Instant::now();
-                let encoded = match imencode(self.format, src) {
-                    Ok(bytes) => bytes,
-                    Err(_) => return,
-                };
-                self.last_encode_us = t_enc.elapsed().as_micros() as u64;
-                self.last_encoded_bytes = encoded.len();
+                    let t_enc = Instant::now();
+                    let encoded = match imencode(self.format, src) {
+                        Ok(bytes) => bytes,
+                        Err(_) => return,
+                    };
+                    self.last_encode_us = t_enc.elapsed().as_micros() as u64;
+                    self.last_encoded_bytes = encoded.len();
 
-                let t_dec = Instant::now();
-                if let Ok(decoded) = imdecode(&encoded, self.imread_mode) {
-                    self.last_decode_us = t_dec.elapsed().as_micros() as u64;
-                    bufs.dst = decoded;
+                    let t_dec = Instant::now();
+                    if let Ok(decoded) = imdecode(&encoded, self.imread_mode) {
+                        self.last_decode_us = t_dec.elapsed().as_micros() as u64;
+                        bufs.dst = decoded;
+                    }
+                    self.roundtrip_cache_key = cache_key;
                 }
 
                 metrics.op_time_us = self.last_encode_us + self.last_decode_us;
